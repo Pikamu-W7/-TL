@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https: blob:; connect-src https://pawoo.net https://mstdn.jp https://misskey.io https://bsky.social https://*.host.bsky.network; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https: blob:; connect-src https://api.tumblr.com https://pawoo.net https://mstdn.jp https://misskey.io https://bsky.social https://*.host.bsky.network; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="まとめTL">
@@ -35,7 +35,7 @@ article{padding:12px 16px;border-bottom:1px solid var(--line)}
 .meta img{width:36px;height:36px;border-radius:8px}
 .name{flex:1;min-width:0;overflow-wrap:anywhere}
 .tag{font-size:11px;padding:1px 6px;border-radius:4px;color:#fff}
-.Pawoo{background:#b56a00}.mstdn{background:#6364ff}.Misskey{background:#4a7d00}.Bluesky{background:#0a66d0}
+.Pawoo{background:#b56a00}.mstdn{background:#6364ff}.Tumblr{background:#36465d}.Misskey{background:#4a7d00}.Bluesky{background:#0a66d0}
 img.emoji,.meta img.emoji{display:inline-block;width:auto;height:1.4em;max-width:100%;vertical-align:middle;border-radius:0}
 .by{display:block}
 .text{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0}
@@ -87,6 +87,10 @@ body.cols{height:100vh;overflow:hidden;display:flex;flex-direction:column}
 <label>misskey.io のアクセストークン<input id="misskey" type="password" autocomplete="off"></label>
 <label>Bluesky のハンドル（例: name.bsky.social）<input id="handle" autocapitalize="off" autocorrect="off"></label>
 <label>Bluesky のアプリパスワード<input id="apppw" type="password" autocomplete="off"></label>
+<label>Tumblr の OAuth Consumer Key<input id="tkey" type="password" autocomplete="off"></label>
+<label>Tumblr の Secret Key<input id="tsecret" type="password" autocomplete="off"></label>
+<button type="button" id="tlogin">Tumblr にログイン</button>
+<div id="tstate"></div>
 <button type="submit">保存して読み込む</button>
 <button type="button" id="clear">この端末から削除</button>
 </form>
@@ -122,7 +126,7 @@ body.cols{height:100vh;overflow:hidden;display:flex;flex-direction:column}
 <script>
 const $ = id => document.getElementById(id);
 const KEY = 'matome-tl';
-const FIELDS = ['powoo','mstdn','misskey','handle','apppw'];
+const FIELDS = ['powoo','mstdn','misskey','handle','apppw','tkey','tsecret'];
 let conf = {};
 try { conf = JSON.parse(localStorage.getItem(KEY)) || {}; } catch {}
 let sources = [], busy = false;
@@ -167,6 +171,94 @@ const mastodon = (host, key) => async s => {
 };
 const powoo = mastodon('pawoo.net', 'powoo');
 const mstdn = mastodon('mstdn.jp', 'mstdn');
+
+// ---- Tumblr ----
+const TUMBLR = 'https://api.tumblr.com/v2';
+const TSTATE = 'matome-tl-tstate';
+// アプリ登録のコールバックURLと同じ形にする
+const redirectUri = () => location.origin + location.pathname.replace(/index\.html$/, '');
+const saveConf = () => { try { localStorage.setItem(KEY, JSON.stringify(conf)); } catch {} };
+
+async function tumblrToken(params) {
+  const r = await api(TUMBLR + '/oauth2/token', {method:'POST',
+    body:new URLSearchParams({...params, client_id:conf.tkey, client_secret:conf.tsecret})});
+  conf.tumblr = {access:r.access_token, refresh:r.refresh_token, expires:Date.now() + (r.expires_in - 60) * 1000};
+  saveConf();
+}
+let refreshing;
+function tumblrRefresh() {
+  refreshing ||= tumblrToken({grant_type:'refresh_token', refresh_token:conf.tumblr.refresh}).finally(() => refreshing = null);
+  return refreshing;
+}
+async function tumblrCall(path, form) {
+  if (Date.now() > conf.tumblr.expires) await tumblrRefresh();
+  const send = () => api(TUMBLR + path, {method:form ? 'POST' : 'GET', headers:{Authorization:'Bearer ' + conf.tumblr.access},
+    body:form ? new URLSearchParams(form) : undefined});
+  try { return (await send()).response; }
+  catch (e) {
+    if (e.status !== 401) throw e;
+    await tumblrRefresh();
+    return (await send()).response;
+  }
+}
+
+// 本文と画像を取り出す
+function blocks(content) {
+  const texts = [], images = [];
+  for (const b of content || []) {
+    if (b.type === 'text') texts.push(b.text);
+    else if (b.type === 'image') {
+      const sizes = [...(b.media || [])].sort((a, c) => a.width - c.width);
+      const m = sizes.find(x => x.width >= 500) || sizes.at(-1);
+      if (m) images.push(m.url);
+    } else if (b.url) texts.push((b.title ? b.title + '\n' : '') + b.url);
+  }
+  return {text:texts.join('\n\n'), images};
+}
+
+async function tumblr(s) {
+  const offset = s.cursor || 0;
+  const posts = (await tumblrCall('/user/dashboard?npf=true&limit=20&offset=' + offset)).posts;
+  s.cursor = offset + posts.length; s.done = !posts.length;
+  return posts.map(w => {
+    const trail = (w.trail || []).map(t => ({who:t.blog?.name || t.broken_blog_name || '不明', ...blocks(t.content)}));
+    const own = blocks(w.content);
+    const plainReblog = trail.length && !own.text && !own.images.length;
+    const name = plainReblog ? trail.at(-1).who : w.blog_name;
+    const text = [...trail.map(t => t.text && (trail.length > 1 || !plainReblog ? t.who + ': ' : '') + t.text), own.text].filter(Boolean).join('\n\n');
+    return {id:'t' + w.id_string, time:w.timestamp * 1000, by:plainReblog ? w.blog_name : '', name, handle:'',
+      icon:TUMBLR + '/blog/' + encodeURIComponent(name) + '/avatar/64', text, cw:'',
+      sensitive:!!w.community_labels?.has_community_label, images:[...trail.flatMap(t => t.images), ...own.images],
+      url:w.post_url, target:w.id_string, reblogKey:w.reblog_key, liked:!!w.liked, reposted:false, noRepost:false, noReply:true, noUndo:true};
+  });
+}
+
+let tumblrBlog;
+async function actTumblr(p, kind, on) {
+  const form = {id:p.target, reblog_key:p.reblogKey};
+  if (kind === 'like') return tumblrCall('/user/' + (on ? 'like' : 'unlike'), form);
+  if (!tumblrBlog) {
+    const blogs = (await tumblrCall('/user/info')).user.blogs;
+    tumblrBlog = (blogs.find(b => b.primary) || blogs[0]).name;
+  }
+  await tumblrCall('/blog/' + encodeURIComponent(tumblrBlog) + '/post/reblog', form);
+}
+
+async function finishTumblrLogin() {
+  const q = new URLSearchParams(location.search);
+  if (!q.has('code') && !q.has('error')) return '';
+  let expected;
+  try { expected = localStorage.getItem(TSTATE); localStorage.removeItem(TSTATE); } catch {}
+  history.replaceState(null, '', location.pathname);
+  if (q.has('error')) return 'Tumblr のログインは許可されませんでした。';
+  if (!expected || q.get('state') !== expected) return 'Tumblr のログインを確認できませんでした。同じブラウザでもう一度ログインしてください。';
+  try {
+    await tumblrToken({grant_type:'authorization_code', code:q.get('code'), redirect_uri:redirectUri()});
+    return '';
+  } catch (e) {
+    return 'Tumblr のログインに失敗しました（' + e.message + '）。キーとコールバックURLを確認してください。';
+  }
+}
 
 async function misskey(s) {
   const body = {i:conf.misskey, limit:30};
@@ -407,6 +499,7 @@ function actions(p, source) {
       b.textContent = label(p[flag]);
       b.classList.toggle('on', p[flag]);
       b.setAttribute('aria-pressed', p[flag]);
+      if (p.noUndo && kind === 'repost') b.disabled = p[flag];
     };
     paint();
     if (kind === 'like') paintLike = paint;
@@ -564,7 +657,8 @@ async function load(reset, only) {
     conf.powoo && {label:'Pawoo', fetch:powoo, act:actPawoo},
     conf.mstdn && {label:'mstdn', fetch:mstdn, act:actMstdn},
     conf.misskey && {label:'Misskey', fetch:misskey, act:actMisskey},
-    conf.handle && conf.apppw && {label:'Bluesky', fetch:bluesky, act:actBluesky}
+    conf.handle && conf.apppw && {label:'Bluesky', fetch:bluesky, act:actBluesky},
+    conf.tumblr && {label:'Tumblr', fetch:tumblr, act:actTumblr}
   ].filter(Boolean).map(s => ({...s, posts:[], done:false}));
   const errors = [];
   await Promise.all(sources.filter(s => !s.done && (!only || s.label === only)).map(async s => {
@@ -818,7 +912,21 @@ $('layout').onclick = () => {
 };
 wide.onchange = () => { applyLayout(); render(); };
 applyLayout();
-load(true);
+const showTumblr = () => $('tstate').textContent = conf.tumblr ? 'Tumblr: ログイン済み' : '';
+$('tlogin').onclick = () => {
+  conf.tkey = $('tkey').value.trim(); conf.tsecret = $('tsecret').value.trim();
+  if (!conf.tkey || !conf.tsecret) return $('tstate').textContent = '2つのキーを入力してください。';
+  saveConf();
+  const state = crypto.randomUUID();
+  try { localStorage.setItem(TSTATE, state); } catch {}
+  location.href = 'https://www.tumblr.com/oauth2/authorize?' + new URLSearchParams(
+    {client_id:conf.tkey, response_type:'code', scope:'basic write offline_access', state, redirect_uri:redirectUri()});
+};
+finishTumblrLogin().then(async message => {
+  showTumblr();
+  await load(true);
+  if (message) $('status').textContent = message;
+});
 </script>
 </body>
 </html>
