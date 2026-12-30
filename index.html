@@ -27,6 +27,10 @@ article{padding:12px 16px;border-bottom:1px solid var(--line)}
 .media{display:grid;grid-template-columns:1fr 1fr;gap:4px}
 .media img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:8px}
 a{color:LinkText;font-size:13px}
+.actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
+.actions button{font-size:14px;min-height:40px}
+.actions .on{font-weight:bold;border-color:currentColor}
+.err{font-size:13px}
 #more{display:block;margin:16px auto}
 [hidden]{display:none!important}
 </style>
@@ -54,8 +58,9 @@ let sources = [], busy = false;
 
 async function api(url, opt = {}) {
   const r = await fetch(url, opt);
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  return r.json();
+  if (!r.ok) throw Object.assign(new Error('HTTP ' + r.status), {status:r.status});
+  const t = await r.text();
+  return t ? JSON.parse(t) : null;
 }
 const json = (body, headers = {}) => ({method:'POST', headers:{'Content-Type':'application/json', ...headers}, body:JSON.stringify(body)});
 
@@ -72,7 +77,8 @@ async function powoo(s) {
   s.cursor = data.at(-1)?.id; s.done = !data.length;
   return data.map(w => {
     const p = w.reblog || w, a = p.account;
-    return {id:'p' + w.id, time:Date.parse(w.created_at), by:w.reblog ? (w.account.display_name || w.account.username) : '',
+    return {id:'p' + w.id, target:p.id, liked:!!p.favourited, reposted:!!p.reblogged,
+      noRepost:p.visibility === 'private' || p.visibility === 'direct', time:Date.parse(w.created_at), by:w.reblog ? (w.account.display_name || w.account.username) : '',
       name:a.display_name || a.username, handle:'@' + a.acct, icon:a.avatar, text:plain(p.content), cw:p.spoiler_text,
       sensitive:p.sensitive, images:(p.media_attachments || []).filter(m => m.preview_url).map(m => m.preview_url), url:p.url || p.uri};
   });
@@ -88,7 +94,8 @@ async function misskey(s) {
     const n = pure ? w.renote : w, u = n.user, files = n.files || [];
     let text = n.text || '';
     if (!pure && w.renote) text += '\n\n引用: ' + (w.renote.text || '（本文なし）');
-    return {id:'m' + w.id, time:Date.parse(w.createdAt), by:pure ? (w.user.name || w.user.username) : '',
+    return {id:'m' + w.id, target:n.id, liked:!!n.myReaction, reposted:false,
+      noRepost:n.visibility === 'followers' || n.visibility === 'specified', visibility:n.visibility, localOnly:!!n.localOnly, time:Date.parse(w.createdAt), by:pure ? (w.user.name || w.user.username) : '',
       name:u.name || u.username, handle:'@' + u.username + (u.host ? '@' + u.host : ''), icon:u.avatarUrl, text, cw:n.cw,
       sensitive:files.some(f => f.isSensitive), images:files.filter(f => f.type?.startsWith('image/') && f.thumbnailUrl).map(f => f.thumbnailUrl),
       url:'https://misskey.io/notes/' + n.id};
@@ -98,6 +105,7 @@ async function misskey(s) {
 async function bskyLogin(s) {
   const r = await api('https://bsky.social/xrpc/com.atproto.server.createSession', json({identifier:conf.handle.replace(/^@/, ''), password:conf.apppw}));
   s.jwt = r.accessJwt;
+  s.did = r.did;
   s.host = r.didDoc?.service?.find(x => x.id.endsWith('#atproto_pds'))?.serviceEndpoint || 'https://bsky.social';
 }
 
@@ -112,11 +120,78 @@ async function bluesky(s) {
     const quote = e?.record?.record || e?.record;
     let text = p.record.text || '';
     if (quote?.value?.text) text += '\n\n引用: ' + quote.value.text;
-    return {id:'b' + p.uri + (repost ? f.reason.indexedAt : ''), time:Date.parse(repost ? f.reason.indexedAt : p.indexedAt),
+    return {target:p.uri, cid:p.cid, likeUri:p.viewer?.like, repostUri:p.viewer?.repost,
+      liked:!!p.viewer?.like, reposted:!!p.viewer?.repost, noRepost:false, id:'b' + p.uri + (repost ? f.reason.indexedAt : ''), time:Date.parse(repost ? f.reason.indexedAt : p.indexedAt),
       by:repost ? (f.reason.by.displayName || f.reason.by.handle) : '', name:a.displayName || a.handle, handle:'@' + a.handle,
       icon:a.avatar, text, cw:'', sensitive:!!p.labels?.length, images,
       url:'https://bsky.app/profile/' + a.did + '/post/' + p.uri.split('/').pop()};
   });
+}
+
+async function actPawoo(p, kind, on) {
+  const verb = kind === 'like' ? (on ? 'favourite' : 'unfavourite') : (on ? 'reblog' : 'unreblog');
+  await api('https://pawoo.net/api/v1/statuses/' + encodeURIComponent(p.target) + '/' + verb,
+    {method:'POST', headers:{Authorization:'Bearer ' + conf.powoo}});
+}
+
+async function actMisskey(p, kind, on) {
+  const path = kind === 'like' ? (on ? 'reactions/create' : 'reactions/delete') : (on ? 'create' : 'unrenote');
+  const body = {i:conf.misskey};
+  if (path === 'create') Object.assign(body, {renoteId:p.target, visibility:p.visibility || 'public', localOnly:p.localOnly});
+  else body.noteId = p.target;
+  if (path === 'reactions/create') body.reaction = '❤';
+  await api('https://misskey.io/api/notes/' + path, json(body));
+}
+
+async function actBluesky(p, kind, on, s) {
+  const collection = 'app.bsky.feed.' + kind;
+  const key = kind + 'Uri';
+  const send = () => {
+    const body = {repo:s.did, collection};
+    if (on) body.record = {$type:collection, subject:{uri:p.target, cid:p.cid}, createdAt:new Date().toISOString()};
+    else body.rkey = p[key].split('/').pop();
+    return api(s.host + '/xrpc/com.atproto.repo.' + (on ? 'createRecord' : 'deleteRecord'), json(body, {Authorization:'Bearer ' + s.jwt}));
+  };
+  if (!s.jwt) await bskyLogin(s);
+  let r;
+  try { r = await send(); }
+  catch (e) {
+    if (e.status !== 400 && e.status !== 401) throw e;
+    await bskyLogin(s); // ログインの期限切れに備えて1回だけやり直す
+    r = await send();
+  }
+  p[key] = on ? r.uri : undefined;
+}
+
+function actions(p, source) {
+  const row = el('div', 'actions');
+  const note = el('span', 'err');
+  const make = (kind, flag, label) => {
+    const b = el('button');
+    const paint = () => {
+      b.textContent = label(p[flag]);
+      b.classList.toggle('on', p[flag]);
+      b.setAttribute('aria-pressed', p[flag]);
+    };
+    paint();
+    b.onclick = async () => {
+      const on = !p[flag];
+      if (kind === 'repost' && !confirm(on ? 'RPしますか？' : 'RPを取り消しますか？')) return;
+      b.disabled = true; note.textContent = '';
+      try {
+        await source.act(p, kind, on, source);
+        p[flag] = on;
+      } catch (e) {
+        note.textContent = '失敗しました（' + e.message + '）' + (e.status === 401 || e.status === 403 ? ' トークンの権限を確認してください' : '');
+      }
+      b.disabled = false; paint();
+    };
+    return b;
+  };
+  row.append(make('like', 'liked', on => on ? '♥ いいね済み' : '♡ いいね'));
+  if (!p.noRepost) row.append(make('repost', 'reposted', on => on ? '🔁 RP済み' : '🔁 RP'));
+  row.append(note);
+  return row;
 }
 
 function el(tag, cls, text) {
@@ -129,7 +204,8 @@ function img(src) {
   const e = el('img'); e.src = src; e.loading = 'lazy'; e.alt = ''; return e;
 }
 
-function card(p, label) {
+function card(p, source) {
+  const label = source.label;
   const art = el('article');
   if (p.by) art.append(el('div', 'meta', '🔁 ' + p.by));
   const meta = el('div', 'meta');
@@ -154,13 +230,14 @@ function card(p, label) {
     a.href = p.url; a.target = '_blank'; a.rel = 'noopener noreferrer';
     art.append(a);
   }
+  art.append(actions(p, source));
   return art;
 }
 
 function render() {
-  const all = sources.flatMap(s => s.posts.map(p => ({p, label:s.label})));
+  const all = sources.flatMap(s => s.posts.map(p => ({p, source:s})));
   all.sort((a, b) => b.p.time - a.p.time);
-  $('list').replaceChildren(...all.map(x => card(x.p, x.label)));
+  $('list').replaceChildren(...all.map(x => card(x.p, x.source)));
   $('more').hidden = !sources.some(s => !s.done && s.posts.length);
 }
 
@@ -168,9 +245,9 @@ async function load(reset) {
   if (busy) return;
   busy = true; $('status').textContent = '読み込み中…';
   if (reset) sources = [
-    conf.powoo && {label:'Pawoo', fetch:powoo},
-    conf.misskey && {label:'Misskey', fetch:misskey},
-    conf.handle && conf.apppw && {label:'Bluesky', fetch:bluesky}
+    conf.powoo && {label:'Pawoo', fetch:powoo, act:actPawoo},
+    conf.misskey && {label:'Misskey', fetch:misskey, act:actMisskey},
+    conf.handle && conf.apppw && {label:'Bluesky', fetch:bluesky, act:actBluesky}
   ].filter(Boolean).map(s => ({...s, posts:[], done:false}));
   const errors = [];
   await Promise.all(sources.filter(s => !s.done).map(async s => {
