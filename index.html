@@ -1,5 +1,210 @@
-まとめTL
-更新
-設定
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https:; connect-src https://powoo.net https://misskey.io https://bsky.social https://*.host.bsky.network; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="まとめTL">
+<title>まとめTL</title>
+<style>
+:root{color-scheme:light dark;--line:#8884}
+body{margin:0;font:16px/1.5 -apple-system,system-ui,sans-serif;background:Canvas;color:CanvasText}
+header{position:sticky;top:0;display:flex;gap:8px;align-items:center;padding:calc(8px + env(safe-area-inset-top)) 16px 8px;background:Canvas;border-bottom:1px solid var(--line)}
+h1{font-size:17px;margin:0;flex:1}
+button{font:inherit;padding:8px 14px;border-radius:8px;border:1px solid var(--line);background:transparent;color:inherit}
+input{box-sizing:border-box;width:100%;font:inherit;padding:8px;margin:4px 0 12px;border-radius:8px;border:1px solid var(--line);background:transparent;color:inherit}
+#settings,#status{padding:8px 16px}
+#status{font-size:13px;white-space:pre-line}
+article{padding:12px 16px;border-bottom:1px solid var(--line)}
+.meta{display:flex;gap:8px;align-items:center;font-size:13px}
+.meta img{width:36px;height:36px;border-radius:8px}
+.name{flex:1;min-width:0;overflow-wrap:anywhere}
+.tag{font-size:11px;padding:1px 6px;border-radius:4px;color:#fff}
+.Powoo{background:#b56a00}.Misskey{background:#4a7d00}.Bluesky{background:#0a66d0}
+.text{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0}
+.media{display:grid;grid-template-columns:1fr 1fr;gap:4px}
+.media img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:8px}
+a{color:LinkText;font-size:13px}
+#more{display:block;margin:16px auto}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header><h1>まとめTL</h1><button id="reload">更新</button><button id="toggle">設定</button></header>
+<form id="settings" hidden>
+<label>powoo.net のアクセストークン<input id="powoo" type="password" autocomplete="off"></label>
+<label>misskey.io のアクセストークン<input id="misskey" type="password" autocomplete="off"></label>
+<label>Bluesky のハンドル（例: name.bsky.social）<input id="handle" autocapitalize="off" autocorrect="off"></label>
+<label>Bluesky のアプリパスワード<input id="apppw" type="password" autocomplete="off"></label>
+<button type="submit">保存して読み込む</button>
+<button type="button" id="clear">この端末から削除</button>
+</form>
+<div id="status"></div>
+<main id="list"></main>
+<button id="more" hidden>もっと読む</button>
+<script>
+const $ = id => document.getElementById(id);
+const KEY = 'matome-tl';
+const FIELDS = ['powoo','misskey','handle','apppw'];
+let conf = {};
+try { conf = JSON.parse(localStorage.getItem(KEY)) || {}; } catch {}
+let sources = [], busy = false;
 
+async function api(url, opt = {}) {
+  const r = await fetch(url, opt);
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return r.json();
+}
+const json = (body, headers = {}) => ({method:'POST', headers:{'Content-Type':'application/json', ...headers}, body:JSON.stringify(body)});
 
+function plain(html) {
+  const d = new DOMParser().parseFromString(html || '', 'text/html');
+  d.querySelectorAll('br').forEach(e => e.replaceWith('\n'));
+  d.querySelectorAll('p').forEach(e => e.append('\n\n'));
+  return d.body.textContent.trim();
+}
+
+async function powoo(s) {
+  const q = s.cursor ? '&max_id=' + encodeURIComponent(s.cursor) : '';
+  const data = await api('https://powoo.net/api/v1/timelines/home?limit=30' + q, {headers:{Authorization:'Bearer ' + conf.powoo}});
+  s.cursor = data.at(-1)?.id; s.done = !data.length;
+  return data.map(w => {
+    const p = w.reblog || w, a = p.account;
+    return {id:'p' + w.id, time:Date.parse(w.created_at), by:w.reblog ? (w.account.display_name || w.account.username) : '',
+      name:a.display_name || a.username, handle:'@' + a.acct, icon:a.avatar, text:plain(p.content), cw:p.spoiler_text,
+      sensitive:p.sensitive, images:(p.media_attachments || []).filter(m => m.preview_url).map(m => m.preview_url), url:p.url || p.uri};
+  });
+}
+
+async function misskey(s) {
+  const body = {i:conf.misskey, limit:30};
+  if (s.cursor) body.untilId = s.cursor;
+  const data = await api('https://misskey.io/api/notes/timeline', json(body));
+  s.cursor = data.at(-1)?.id; s.done = !data.length;
+  return data.map(w => {
+    const pure = w.renote && !w.text && !w.cw && !(w.files || []).length && !w.poll;
+    const n = pure ? w.renote : w, u = n.user, files = n.files || [];
+    let text = n.text || '';
+    if (!pure && w.renote) text += '\n\n引用: ' + (w.renote.text || '（本文なし）');
+    return {id:'m' + w.id, time:Date.parse(w.createdAt), by:pure ? (w.user.name || w.user.username) : '',
+      name:u.name || u.username, handle:'@' + u.username + (u.host ? '@' + u.host : ''), icon:u.avatarUrl, text, cw:n.cw,
+      sensitive:files.some(f => f.isSensitive), images:files.filter(f => f.type?.startsWith('image/') && f.thumbnailUrl).map(f => f.thumbnailUrl),
+      url:'https://misskey.io/notes/' + n.id};
+  });
+}
+
+async function bskyLogin(s) {
+  const r = await api('https://bsky.social/xrpc/com.atproto.server.createSession', json({identifier:conf.handle.replace(/^@/, ''), password:conf.apppw}));
+  s.jwt = r.accessJwt;
+  s.host = r.didDoc?.service?.find(x => x.id.endsWith('#atproto_pds'))?.serviceEndpoint || 'https://bsky.social';
+}
+
+async function bluesky(s) {
+  if (!s.jwt) await bskyLogin(s);
+  const q = s.cursor ? '&cursor=' + encodeURIComponent(s.cursor) : '';
+  const data = await api(s.host + '/xrpc/app.bsky.feed.getTimeline?limit=30' + q, {headers:{Authorization:'Bearer ' + s.jwt}});
+  s.cursor = data.cursor; s.done = !data.cursor || !data.feed.length;
+  return data.feed.map(f => {
+    const p = f.post, a = p.author, e = p.embed, repost = f.reason?.$type?.endsWith('#reasonRepost');
+    const images = (e?.images || e?.media?.images || []).map(i => i.thumb);
+    const quote = e?.record?.record || e?.record;
+    let text = p.record.text || '';
+    if (quote?.value?.text) text += '\n\n引用: ' + quote.value.text;
+    return {id:'b' + p.uri + (repost ? f.reason.indexedAt : ''), time:Date.parse(repost ? f.reason.indexedAt : p.indexedAt),
+      by:repost ? (f.reason.by.displayName || f.reason.by.handle) : '', name:a.displayName || a.handle, handle:'@' + a.handle,
+      icon:a.avatar, text, cw:'', sensitive:!!p.labels?.length, images,
+      url:'https://bsky.app/profile/' + a.did + '/post/' + p.uri.split('/').pop()};
+  });
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text) e.textContent = text;
+  return e;
+}
+function img(src) {
+  const e = el('img'); e.src = src; e.loading = 'lazy'; e.alt = ''; return e;
+}
+
+function card(p, label) {
+  const art = el('article');
+  if (p.by) art.append(el('div', 'meta', '🔁 ' + p.by));
+  const meta = el('div', 'meta');
+  if (p.icon) meta.append(img(p.icon));
+  meta.append(el('div', 'name', p.name + ' ' + p.handle), el('span', 'tag ' + label, label));
+  art.append(meta);
+  const body = el('div');
+  body.append(el('div', 'text', p.text));
+  if (p.images.length) {
+    const g = el('div', 'media');
+    p.images.forEach(src => g.append(img(src)));
+    body.append(g);
+  }
+  if (p.cw || p.sensitive) {
+    const d = el('details');
+    d.append(el('summary', '', p.cw || '閲覧注意（タップで表示）'), body);
+    art.append(d);
+  } else art.append(body);
+  const time = new Date(p.time).toLocaleString('ja-JP', {month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit'});
+  if (/^https:\/\//.test(p.url)) {
+    const a = el('a', '', time + ' 元の投稿を開く');
+    a.href = p.url; a.target = '_blank'; a.rel = 'noopener noreferrer';
+    art.append(a);
+  }
+  return art;
+}
+
+function render() {
+  const all = sources.flatMap(s => s.posts.map(p => ({p, label:s.label})));
+  all.sort((a, b) => b.p.time - a.p.time);
+  $('list').replaceChildren(...all.map(x => card(x.p, x.label)));
+  $('more').hidden = !sources.some(s => !s.done && s.posts.length);
+}
+
+async function load(reset) {
+  if (busy) return;
+  busy = true; $('status').textContent = '読み込み中…';
+  if (reset) sources = [
+    conf.powoo && {label:'Powoo', fetch:powoo},
+    conf.misskey && {label:'Misskey', fetch:misskey},
+    conf.handle && conf.apppw && {label:'Bluesky', fetch:bluesky}
+  ].filter(Boolean).map(s => ({...s, posts:[], done:false}));
+  const errors = [];
+  await Promise.all(sources.filter(s => !s.done).map(async s => {
+    try {
+      const got = await s.fetch(s);
+      const seen = new Set(s.posts.map(p => p.id));
+      s.posts.push(...got.filter(p => !seen.has(p.id)));
+    } catch (e) {
+      s.jwt = null;
+      errors.push(s.label + ' の読み込みに失敗しました（' + e.message + '）');
+    }
+  }));
+  render();
+  $('status').textContent = sources.length ? errors.join('\n') : '「設定」からアカウントを登録してください。';
+  busy = false;
+}
+
+FIELDS.forEach(f => $(f).value = conf[f] || '');
+$('toggle').onclick = () => $('settings').hidden = !$('settings').hidden;
+$('reload').onclick = () => load(true);
+$('more').onclick = () => load(false);
+$('settings').onsubmit = e => {
+  e.preventDefault();
+  FIELDS.forEach(f => conf[f] = $(f).value.trim());
+  try { localStorage.setItem(KEY, JSON.stringify(conf)); } catch {}
+  $('settings').hidden = true;
+  load(true);
+};
+$('clear').onclick = () => {
+  try { localStorage.removeItem(KEY); } catch {}
+  location.reload();
+};
+$('settings').hidden = FIELDS.some(f => conf[f]);
+load(true);
+</script>
+</body>
+</html>
