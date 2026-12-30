@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://api.tumblr.com">
+<title>Tumblr接続テスト</title>
+<style>:root{color-scheme:light dark}body{font:16px/1.6 system-ui,sans-serif;padding:16px}pre{white-space:pre-wrap}button{font:inherit;padding:10px 16px}</style>
+</head>
+<body>
+<p>ブラウザから Tumblr に直接接続できるかを調べます。キーは使いません。</p>
+<button id="run">テストする</button>
+<pre id="out"></pre>
+<script>
+const tests = [
+  ['ダッシュボード', 'https://api.tumblr.com/v2/user/dashboard', {headers:{Authorization:'Bearer test'}}],
+  ['ログイン用トークン', 'https://api.tumblr.com/v2/oauth2/token', {method:'POST', body:new URLSearchParams({grant_type:'authorization_code', code:'test', client_id:'test', client_secret:'test'})}]
+];
+document.getElementById('run').onclick = async () => {
+  const out = document.getElementById('out');
+  out.textContent = '確認中…';
+  const lines = await Promise.all(tests.map(async ([name, url, opt]) => {
+    try {
+      const r = await fetch(url, opt);
+      // ダミーの値なので、エラー番号が返れば「応答を読めた」ことになる
+      return name + ': 接続できる（HTTP ' + r.status + '）';
+    } catch (e) {
+      return name + ': 接続できない（' + e.message + '）';
+    }
+  }));
+  out.textContent = lines.join('\n');
+};
+</script>
+</body>
+</html>
