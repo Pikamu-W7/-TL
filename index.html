@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https:; connect-src https://pawoo.net https://mstdn.jp https://misskey.io https://bsky.social https://*.host.bsky.network; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https: blob:; connect-src https://pawoo.net https://mstdn.jp https://misskey.io https://bsky.social https://*.host.bsky.network; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="まとめTL">
@@ -21,6 +21,13 @@ textarea,select{box-sizing:border-box;width:100%;font:inherit;padding:8px;margin
 #targets label{display:flex;gap:8px;align-items:center;min-height:36px}
 #targets input{width:20px;height:20px;margin:0}
 #targets .over{color:#e5484d;font-weight:bold}
+fieldset{border:0;padding:0;margin:0 0 8px;min-width:0}
+.pick input{margin-bottom:4px}
+.check{display:flex;gap:8px;align-items:center;min-height:40px}
+.check input{width:20px;height:20px;margin:0}
+.preview{display:flex;gap:8px;align-items:center;margin-bottom:8px}
+.preview img{width:64px;height:64px;object-fit:cover;border-radius:8px}
+.preview input{flex:1;min-width:0;margin:0}
 #result{font-size:14px;white-space:pre-line;margin-top:8px}
 #status{font-size:13px;white-space:pre-line}
 article{padding:12px 16px;border-bottom:1px solid var(--line)}
@@ -67,6 +74,19 @@ a{color:LinkText;font-size:13px}
 </form>
 <form id="compose" hidden>
 <textarea id="body" rows="5" placeholder="いまどうしてる？" aria-label="本文"></textarea>
+<fieldset id="mediaBox">
+<label class="pick">画像を追加（4枚まで）<input id="files" type="file" accept="image/jpeg,image/png,image/webp" multiple></label>
+<div id="previews"></div>
+<div id="sensBox" hidden>
+<label class="check"><input id="sens" type="checkbox">閲覧注意にする</label>
+<label id="labelBox" hidden>Bluesky での分類<select id="bskyLabel">
+<option value="porn">成人向け</option>
+<option value="sexual">性的な表現</option>
+<option value="nudity">ヌード</option>
+<option value="graphic-media">暴力・グロテスク</option>
+</select></label>
+</div>
+</fieldset>
 <div id="targets"></div>
 <label>公開範囲<select id="vis">
 <option value="public">公開</option>
@@ -506,13 +526,24 @@ async function load(reset) {
   busy = false;
 }
 
-const mastodonPost = (host, key) => async (text, vis, to) => {
+const mastodonPost = (host, key, mediaPath) => async (text, vis, to, media) => {
   const body = {status:text, visibility:vis};
+  if (media) {
+    body.media_ids = [];
+    for (const m of media.images) {
+      const form = new FormData();
+      form.append('file', m.full, m.name);
+      if (m.alt) form.append('description', m.alt);
+      const r = await api('https://' + host + mediaPath, {method:'POST', headers:{Authorization:'Bearer ' + conf[key]}, body:form});
+      body.media_ids.push(r.id);
+    }
+    body.sensitive = media.sensitive;
+  }
   if (to) Object.assign(body, {in_reply_to_id:to.target, spoiler_text:to.cw || '', sensitive:!!to.cw});
   await api('https://' + host + '/api/v1/statuses', json(body, {Authorization:'Bearer ' + conf[key]}));
 };
-const postPawoo = mastodonPost('pawoo.net', 'powoo');
-const postMstdn = mastodonPost('mstdn.jp', 'mstdn');
+const postPawoo = mastodonPost('pawoo.net', 'powoo', '/api/v1/media');
+const postMstdn = mastodonPost('mstdn.jp', 'mstdn', '/api/v2/media');
 const NETS = [
   {label:'Pawoo', max:500, ready:() => conf.powoo, post:postPawoo},
   {label:'mstdn', max:500, ready:() => conf.mstdn, post:postMstdn},
@@ -521,13 +552,27 @@ const NETS = [
 ];
 const session = {}; // Bluesky の投稿用ログイン
 
-async function postMisskey(text, vis, to) {
+async function postMisskey(text, vis, to, media) {
   const visibility = to ? to.vis : {public:'public', unlisted:'home', private:'followers'}[vis];
   const body = {i:conf.misskey, text, visibility};
   if (to) {
     Object.assign(body, {replyId:to.target, localOnly:to.localOnly});
     if (to.cw) body.cw = to.cw;
     if (visibility === 'specified') body.visibleUserIds = to.toUsers;
+  }
+  if (media) {
+    body.fileIds = [];
+    for (const m of media.images) {
+      const form = new FormData();
+      form.append('i', conf.misskey);
+      form.append('isSensitive', String(media.sensitive));
+      form.append('force', 'true'); // 同じ画像が前にあっても、今回の指定で登録し直す
+      form.append('name', m.name);
+      if (m.alt) form.append('comment', m.alt);
+      form.append('file', m.full, m.name);
+      body.fileIds.push((await api('https://misskey.io/api/drive/files/create', {method:'POST', body:form})).id);
+    }
+    if (!text) delete body.text;
   }
   await api('https://misskey.io/api/notes/create', json(body));
 }
@@ -541,18 +586,90 @@ function facets(text) {
       features:[m[1] ? {$type:'app.bsky.richtext.facet#link', uri:found} : {$type:'app.bsky.richtext.facet#tag', tag:m[2]}]};
   });
 }
-async function postBluesky(text, vis, to) {
-  const send = () => api(session.host + '/xrpc/com.atproto.repo.createRecord', json({repo:session.did, collection:'app.bsky.feed.post',
-    record:{$type:'app.bsky.feed.post', text, facets:facets(text),
-      reply:to ? {root:to.root, parent:{uri:to.target, cid:to.cid}} : undefined, langs:['ja'], createdAt:new Date().toISOString()}},
-    {Authorization:'Bearer ' + session.jwt}));
+async function bskyCall(path, makeOptions) {
   if (!session.jwt) await bskyLogin(session);
-  try { await send(); }
+  const send = () => {
+    const o = makeOptions();
+    o.headers = {...o.headers, Authorization:'Bearer ' + session.jwt};
+    return api(session.host + '/xrpc/' + path, o);
+  };
+  try { return await send(); }
   catch (e) {
     if (e.status !== 400 && e.status !== 401) throw e;
     await bskyLogin(session);
-    await send();
+    return send();
   }
+}
+async function postBluesky(text, vis, to, media) {
+  let embed, labels;
+  if (media) {
+    const images = [];
+    for (const m of media.images) {
+      const r = await bskyCall('com.atproto.repo.uploadBlob', () => ({method:'POST', headers:{'Content-Type':m.small.type}, body:m.small}));
+      images.push({alt:m.alt, image:r.blob, aspectRatio:{width:m.width, height:m.height}});
+    }
+    embed = {$type:'app.bsky.embed.images', images};
+    if (media.sensitive) labels = {$type:'com.atproto.label.defs#selfLabels', values:[{val:media.label}]};
+  }
+  await bskyCall('com.atproto.repo.createRecord', () => json({repo:session.did, collection:'app.bsky.feed.post',
+    record:{$type:'app.bsky.feed.post', text, facets:facets(text), embed, labels,
+      reply:to ? {root:to.root, parent:{uri:to.target, cid:to.cid}} : undefined, langs:['ja'], createdAt:new Date().toISOString()}}));
+}
+
+// 画像は描き直してから送る（位置情報などの付加情報が消える）
+let picked = [], preparing = false;
+function encode(source, edge, type, quality) {
+  const scale = Math.min(1, edge / Math.max(source.naturalWidth, source.naturalHeight));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(source.naturalWidth * scale));
+  c.height = Math.max(1, Math.round(source.naturalHeight * scale));
+  const g = c.getContext('2d');
+  if (type === 'image/jpeg') { g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); }
+  g.drawImage(source, 0, 0, c.width, c.height);
+  return new Promise((ok, ng) => c.toBlob(b => b ? ok({blob:b, width:c.width, height:c.height}) : ng(new Error('画像を変換できません')), type, quality));
+}
+async function prepare(file) {
+  const url = URL.createObjectURL(file), source = new Image();
+  source.src = url;
+  await source.decode();
+  const png = file.type === 'image/png';
+  let full = await encode(source, 2048, png ? 'image/png' : 'image/jpeg', 0.92);
+  if (full.blob.size > 8e6) full = await encode(source, 2048, 'image/jpeg', 0.92);
+  const LIMIT = 976000; // Bluesky の上限
+  let small = full;
+  for (const [edge, q] of [[2048,0.92],[2048,0.82],[1600,0.82],[1200,0.8],[900,0.75]]) {
+    if (small.blob.size <= LIMIT) break;
+    small = await encode(source, edge, 'image/jpeg', q);
+  }
+  if (small.blob.size > LIMIT) throw new Error('画像が大きすぎます');
+  return {url, full:full.blob, small:small.blob, width:small.width, height:small.height, alt:'',
+    name:'image.' + (full.blob.type === 'image/png' ? 'png' : 'jpg')};
+}
+function paintPreviews() {
+  $('previews').replaceChildren(...picked.map(m => {
+    const row = el('div', 'preview'), alt = el('input'), del = el('button', '', '削除');
+    alt.placeholder = '画像の説明（任意）'; alt.value = m.alt; alt.setAttribute('aria-label', '画像の説明');
+    alt.oninput = () => m.alt = alt.value;
+    del.type = 'button';
+    del.onclick = () => { URL.revokeObjectURL(m.url); picked = picked.filter(x => x !== m); paintPreviews(); count(); };
+    row.append(img(m.url), alt, del);
+    return row;
+  }));
+  $('sensBox').hidden = !picked.length;
+}
+async function addFiles() {
+  const files = [...$('files').files];
+  $('files').value = '';
+  preparing = true; $('mediaBox').disabled = true; count();
+  $('result').textContent = '画像を準備中…';
+  const errors = files.length + picked.length > 4 ? ['画像は4枚までです。超えた分は追加していません。'] : [];
+  for (const f of files.slice(0, 4 - picked.length)) {
+    try { picked.push(await prepare(f)); }
+    catch (e) { errors.push(f.name + ' を追加できませんでした'); }
+  }
+  preparing = false; $('mediaBox').disabled = false;
+  $('result').textContent = errors.join('\n');
+  paintPreviews(); count();
 }
 
 const length = text => [...new Intl.Segmenter().segment(text)].length;
@@ -569,7 +686,7 @@ function buildTargets() {
 }
 function count() {
   const len = length($('body').value.trim()), pub = $('vis').value === 'public';
-  let ok = len > 0, any = false;
+  let ok = (len > 0 || picked.length > 0) && !preparing, any = false;
   $('targets').querySelectorAll('input').forEach(box => {
     const n = NETS.find(x => x.label === box.value);
     box.disabled = sending || (n.label === 'Bluesky' && !pub);
@@ -578,6 +695,7 @@ function count() {
     box.nextSibling.className = active && len > n.max ? 'over' : '';
     if (active) { any = true; if (len > n.max) ok = false; }
   });
+  $('labelBox').hidden = !$('sens').checked || !$('targets').querySelector('input[value=Bluesky]:checked:enabled');
   $('send').disabled = sending || !ok || !any;
 }
 
@@ -585,29 +703,35 @@ $('write').onclick = () => {
   $('compose').hidden = !$('compose').hidden;
   if (!$('compose').hidden) { buildTargets(); scrollTo(0, 0); $('body').focus(); }
 };
-$('body').oninput = $('vis').onchange = $('targets').onchange = count;
+$('body').oninput = $('vis').onchange = $('targets').onchange = $('sens').onchange = count;
+$('files').onchange = addFiles;
 $('compose').onsubmit = async e => {
   e.preventDefault();
   if (sending) return;
   const text = $('body').value.trim(), vis = $('vis').value;
   const boxes = [...$('targets').querySelectorAll('input')].filter(b => b.checked && !b.disabled);
-  if (!boxes.length || !confirm(boxes.map(b => b.value).join('・') + ' に投稿しますか？（' + $('vis').selectedOptions[0].textContent.split('（')[0] + '）')) return;
-  sending = true; $('body').readOnly = true; $('vis').disabled = true; count();
+  const media = picked.length ? {images:picked, sensitive:$('sens').checked, label:$('bskyLabel').value} : null;
+  const note = media ? '\n画像' + picked.length + '枚・閲覧注意' + (media.sensitive ? 'あり' : 'なし') : '';
+  if (!boxes.length || !confirm(boxes.map(b => b.value).join('・') + ' に投稿しますか？（' + $('vis').selectedOptions[0].textContent.split('（')[0] + '）' + note)) return;
+  sending = true; $('mediaBox').disabled = true; $('body').readOnly = true; $('vis').disabled = true; count();
   $('result').textContent = '送信中…';
   const results = await Promise.all(boxes.map(async box => {
     try {
-      await NETS.find(n => n.label === box.value).post(text, vis);
+      await NETS.find(n => n.label === box.value).post(text, vis, undefined, media);
       box.checked = false; // 成功した先は外して、二重投稿を防ぐ
       return {ok:true, msg:box.value + ': 投稿しました'};
     } catch (err) {
       return {ok:false, msg:box.value + ': 失敗しました（' + err.message + '）'};
     }
   }));
-  sending = false; $('body').readOnly = false; $('vis').disabled = false;
+  sending = false; $('body').readOnly = false; $('vis').disabled = false; $('mediaBox').disabled = false;
   const failed = results.some(r => !r.ok);
   $('result').textContent = results.map(r => r.msg).join('\n') + (failed ? '\n失敗した先は、実際に投稿されていないか確認してから「投稿する」で再送してください。' : '');
   if (!failed) {
     $('body').value = '';
+    picked.forEach(m => URL.revokeObjectURL(m.url));
+    picked = []; $('sens').checked = false;
+    paintPreviews();
     buildTargets();
     load(true);
   } else count();
