@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https:; connect-src https://pawoo.net https://misskey.io https://bsky.social https://*.host.bsky.network; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https:; connect-src https://pawoo.net https://mstdn.jp https://misskey.io https://bsky.social https://*.host.bsky.network; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="まとめTL">
@@ -28,7 +28,7 @@ article{padding:12px 16px;border-bottom:1px solid var(--line)}
 .meta img{width:36px;height:36px;border-radius:8px}
 .name{flex:1;min-width:0;overflow-wrap:anywhere}
 .tag{font-size:11px;padding:1px 6px;border-radius:4px;color:#fff}
-.Pawoo{background:#b56a00}.Misskey{background:#4a7d00}.Bluesky{background:#0a66d0}
+.Pawoo{background:#b56a00}.mstdn{background:#6364ff}.Misskey{background:#4a7d00}.Bluesky{background:#0a66d0}
 img.emoji,.meta img.emoji{display:inline-block;width:auto;height:1.4em;max-width:100%;vertical-align:middle;border-radius:0}
 .by{display:block}
 .text{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0}
@@ -47,6 +47,7 @@ a{color:LinkText;font-size:13px}
 <header><h1>まとめTL</h1><button id="write">投稿</button><button id="reload">更新</button><button id="toggle">設定</button></header>
 <form id="settings" hidden>
 <label>pawoo.net のアクセストークン<input id="powoo" type="password" autocomplete="off"></label>
+<label>mstdn.jp のアクセストークン<input id="mstdn" type="password" autocomplete="off"></label>
 <label>misskey.io のアクセストークン<input id="misskey" type="password" autocomplete="off"></label>
 <label>Bluesky のハンドル（例: name.bsky.social）<input id="handle" autocapitalize="off" autocorrect="off"></label>
 <label>Bluesky のアプリパスワード<input id="apppw" type="password" autocomplete="off"></label>
@@ -70,7 +71,7 @@ a{color:LinkText;font-size:13px}
 <script>
 const $ = id => document.getElementById(id);
 const KEY = 'matome-tl';
-const FIELDS = ['powoo','misskey','handle','apppw'];
+const FIELDS = ['powoo','mstdn','misskey','handle','apppw'];
 let conf = {};
 try { conf = JSON.parse(localStorage.getItem(KEY)) || {}; } catch {}
 let sources = [], busy = false;
@@ -101,9 +102,9 @@ function misskeyEmoji(host, ...maps) {
     : host ? undefined : 'https://misskey.io/emoji/' + encodeURIComponent(name) + '.webp';
 }
 
-async function powoo(s) {
+const mastodon = (host, key) => async s => {
   const q = s.cursor ? '&max_id=' + encodeURIComponent(s.cursor) : '';
-  const data = await api('https://pawoo.net/api/v1/timelines/home?limit=30' + q, {headers:{Authorization:'Bearer ' + conf.powoo}});
+  const data = await api('https://' + host + '/api/v1/timelines/home?limit=30' + q, {headers:{Authorization:'Bearer ' + conf[key]}});
   s.cursor = data.at(-1)?.id; s.done = !data.length;
   return data.map(w => {
     const p = w.reblog || w, a = p.account;
@@ -112,7 +113,9 @@ async function powoo(s) {
       name:a.display_name || a.username, handle:'@' + a.acct, icon:a.avatar, text:plain(p.content), cw:p.spoiler_text,
       sensitive:p.sensitive, images:(p.media_attachments || []).filter(m => m.preview_url).map(m => m.preview_url), url:p.url || p.uri};
   });
-}
+};
+const powoo = mastodon('pawoo.net', 'powoo');
+const mstdn = mastodon('mstdn.jp', 'mstdn');
 
 async function misskey(s) {
   const body = {i:conf.misskey, limit:30};
@@ -159,11 +162,13 @@ async function bluesky(s) {
   });
 }
 
-async function actPawoo(p, kind, on) {
+const mastodonAct = (host, key) => async (p, kind, on) => {
   const verb = kind === 'like' ? (on ? 'favourite' : 'unfavourite') : (on ? 'reblog' : 'unreblog');
-  await api('https://pawoo.net/api/v1/statuses/' + encodeURIComponent(p.target) + '/' + verb,
-    {method:'POST', headers:{Authorization:'Bearer ' + conf.powoo}});
-}
+  await api('https://' + host + '/api/v1/statuses/' + encodeURIComponent(p.target) + '/' + verb,
+    {method:'POST', headers:{Authorization:'Bearer ' + conf[key]}});
+};
+const actPawoo = mastodonAct('pawoo.net', 'powoo');
+const actMstdn = mastodonAct('mstdn.jp', 'mstdn');
 
 async function actMisskey(p, kind, on) {
   const path = kind === 'like' ? (on ? 'reactions/create' : 'reactions/delete') : (on ? 'create' : 'unrenote');
@@ -292,6 +297,7 @@ async function load(reset) {
   busy = true; $('status').textContent = '読み込み中…';
   if (reset) sources = [
     conf.powoo && {label:'Pawoo', fetch:powoo, act:actPawoo},
+    conf.mstdn && {label:'mstdn', fetch:mstdn, act:actMstdn},
     conf.misskey && {label:'Misskey', fetch:misskey, act:actMisskey},
     conf.handle && conf.apppw && {label:'Bluesky', fetch:bluesky, act:actBluesky}
   ].filter(Boolean).map(s => ({...s, posts:[], done:false}));
@@ -311,16 +317,19 @@ async function load(reset) {
   busy = false;
 }
 
+const mastodonPost = (host, key) => async (text, vis) => {
+  await api('https://' + host + '/api/v1/statuses', json({status:text, visibility:vis}, {Authorization:'Bearer ' + conf[key]}));
+};
+const postPawoo = mastodonPost('pawoo.net', 'powoo');
+const postMstdn = mastodonPost('mstdn.jp', 'mstdn');
 const NETS = [
   {label:'Pawoo', max:500, ready:() => conf.powoo, post:postPawoo},
+  {label:'mstdn', max:500, ready:() => conf.mstdn, post:postMstdn},
   {label:'Misskey', max:3000, ready:() => conf.misskey, post:postMisskey},
   {label:'Bluesky', max:300, ready:() => conf.handle && conf.apppw, post:postBluesky}
 ];
 const session = {}; // Bluesky の投稿用ログイン
 
-async function postPawoo(text, vis) {
-  await api('https://pawoo.net/api/v1/statuses', json({status:text, visibility:vis}, {Authorization:'Bearer ' + conf.powoo}));
-}
 async function postMisskey(text, vis) {
   const visibility = {public:'public', unlisted:'home', private:'followers'}[vis];
   await api('https://misskey.io/api/notes/create', json({i:conf.misskey, text, visibility}));
