@@ -39,7 +39,12 @@ a{color:LinkText;font-size:13px}
 .actions button{font-size:14px;min-height:40px}
 .actions .on{font-weight:bold;border-color:currentColor}
 .err{font-size:13px}
-.reply{flex-basis:100%}
+.reply,.reactions{flex-basis:100%;min-width:0}
+.reactions{order:-1}
+.chips{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.actions .chips button{min-height:36px;padding:4px 8px}
+.chips img.emoji{max-width:110px}
+.picker{margin-top:8px}
 #more{display:block;margin:16px auto}
 [hidden]{display:none!important}
 </style>
@@ -129,7 +134,8 @@ async function misskey(s) {
     let text = n.text || '';
     if (!pure && w.renote) text += '\n\n引用: ' + (w.renote.text || '（本文なし）');
     return {emoji:misskeyEmoji(u.host, w.renote?.emojis, w.renote?.user?.emojis, n.emojis, u.emojis),
-      byEmoji:misskeyEmoji(w.user.host, w.user.emojis), id:'m' + w.id, target:n.id, vis:n.visibility || 'public', mention:u.host ? '@' + u.username + '@' + u.host + ' ' : '',
+      byEmoji:misskeyEmoji(w.user.host, w.user.emojis), id:'m' + w.id, target:n.id, reactions:{...n.reactions}, reactionEmojis:n.reactionEmojis || {}, myReaction:n.myReaction || null,
+      likeOnly:n.reactionAcceptance === 'likeOnly', vis:n.visibility || 'public', mention:u.host ? '@' + u.username + '@' + u.host + ' ' : '',
       toUsers:[...new Set([n.userId || u.id, ...(n.visibleUserIds || [])])].filter(Boolean), liked:!!n.myReaction, reposted:false,
       noRepost:n.visibility === 'followers' || n.visibility === 'specified', visibility:n.visibility, localOnly:!!n.localOnly, time:Date.parse(w.createdAt), by:pure ? (w.user.name || w.user.username) : '',
       name:u.name || u.username, handle:'@' + u.username + (u.host ? '@' + u.host : ''), icon:u.avatarUrl, text, cw:n.cw,
@@ -173,13 +179,30 @@ const mastodonAct = (host, key) => async (p, kind, on) => {
 const actPawoo = mastodonAct('pawoo.net', 'powoo');
 const actMstdn = mastodonAct('mstdn.jp', 'mstdn');
 
+async function setReaction(p, next) {
+  const call = (path, extra) => api('https://misskey.io/api/notes/' + path, json({i:conf.misskey, noteId:p.target, ...extra}));
+  const add = (key, n) => {
+    p.reactions[key] = (p.reactions[key] || 0) + n;
+    if (p.reactions[key] <= 0) delete p.reactions[key];
+  };
+  // 1つの投稿に付けられるのは1個なので、変えるときは先に外す
+  if (p.myReaction || !next) {
+    await call('reactions/delete');
+    if (p.myReaction) add(p.myReaction, -1);
+    p.myReaction = null; p.liked = false;
+  }
+  if (next) {
+    await call('reactions/create', {reaction:next.replace('@.:', ':')});
+    add(next, 1);
+    p.myReaction = next; p.liked = true;
+  }
+}
+
 async function actMisskey(p, kind, on) {
-  const path = kind === 'like' ? (on ? 'reactions/create' : 'reactions/delete') : (on ? 'create' : 'unrenote');
-  const body = {i:conf.misskey};
-  if (path === 'create') Object.assign(body, {renoteId:p.target, visibility:p.visibility || 'public', localOnly:p.localOnly});
-  else body.noteId = p.target;
-  if (path === 'reactions/create') body.reaction = '❤';
-  await api('https://misskey.io/api/notes/' + path, json(body));
+  if (kind === 'like') return setReaction(p, on ? '❤' : null);
+  if (!on) return api('https://misskey.io/api/notes/unrenote', json({i:conf.misskey, noteId:p.target}));
+  await api('https://misskey.io/api/notes/create',
+    json({i:conf.misskey, renoteId:p.target, visibility:p.visibility || 'public', localOnly:p.localOnly}));
 }
 
 async function actBluesky(p, kind, on, s) {
@@ -236,9 +259,102 @@ function replyBox(p, source) {
   return box;
 }
 
+const QUICK = ['👍','❤','😆','🤔','😮','🎉','💢','😥','😇','🍮'];
+const RECENT = 'matome-tl-recent';
+let emojiList; // misskey.io の絵文字一覧（最初に選ぶときに1回だけ読み込む）
+
+function recent() {
+  try { const r = JSON.parse(localStorage.getItem(RECENT)); return Array.isArray(r) ? r : []; } catch { return []; }
+}
+function reactionFace(p, key) {
+  const m = key.match(/^:([^@:]+)(?:@([^:]+))?:$/);
+  if (!m) return el('span', '', key);
+  const local = !m[2] || m[2] === '.';
+  const url = local ? 'https://misskey.io/emoji/' + encodeURIComponent(m[1]) + '.webp' : p.reactionEmojis[m[1] + '@' + m[2]];
+  return rich('span', '', ':' + m[1] + ':', () => url);
+}
+
+function reactionArea(p, onChange) {
+  const area = el('div', 'reactions'), chips = el('div', 'chips'), picker = el('div', 'picker'), note = el('div', 'err');
+  picker.hidden = true;
+  let busy = false;
+  const choose = async key => {
+    if (busy) return;
+    busy = true; note.textContent = '';
+    try {
+      await setReaction(p, p.myReaction === key ? null : key);
+      if (p.myReaction) {
+        try { localStorage.setItem(RECENT, JSON.stringify([key, ...recent().filter(k => k !== key)].slice(0, 12))); } catch {}
+      }
+      picker.hidden = true;
+    } catch (e) {
+      note.textContent = '失敗しました（' + e.message + '）';
+    }
+    busy = false; onChange();
+  };
+  const chip = (key, count) => {
+    const b = el('button', p.myReaction === key ? 'on' : '');
+    b.type = 'button'; b.title = key.replace('@.', '');
+    b.append(reactionFace(p, key));
+    if (count) b.append(' ' + count);
+    // ほかのサーバーの絵文字は、misskey.io からは付けられない
+    const remote = /@[^.:][^:]*:$/.test(key);
+    b.disabled = remote && p.myReaction !== key;
+    b.onclick = () => choose(key);
+    return b;
+  };
+  let showAll = false;
+  const paint = () => {
+    const all = Object.entries(p.reactions).sort((a, b) => b[1] - a[1]);
+    const shown = showAll ? all : all.filter(([k], i) => i < 12 || k === p.myReaction);
+    chips.replaceChildren(...shown.map(([k, c]) => chip(k, c)));
+    if (all.length > shown.length) {
+      const rest = el('button', '', 'ほか' + (all.length - shown.length) + '種類');
+      rest.type = 'button';
+      rest.onclick = () => { showAll = true; paint(); };
+      chips.append(rest);
+    }
+    if (!p.likeOnly) chips.append(open);
+  };
+
+  const open = el('button', '', '＋リアクション');
+  const search = el('input'), found = el('div', 'chips');
+  search.placeholder = '絵文字の名前で検索'; search.autocapitalize = 'off'; search.setAttribute('aria-label', '絵文字の検索');
+  const list = () => {
+    const q = search.value.trim().toLowerCase().replaceAll(':', '');
+    let keys = [...new Set([...recent(), ...QUICK])];
+    if (q) {
+      const hits = (emojiList || []).filter(e => e.name.toLowerCase().includes(q) || e.aliases?.some(a => a.toLowerCase().includes(q)));
+      hits.sort((a, b) => (b.name.toLowerCase().startsWith(q) ? 1 : 0) - (a.name.toLowerCase().startsWith(q) ? 1 : 0));
+      keys = hits.slice(0, 40).map(e => ':' + e.name + '@.:');
+    }
+    found.replaceChildren(...keys.map(k => chip(k)));
+    if (q && !keys.length) found.append(emojiList ? '見つかりません' : '絵文字一覧を読み込み中…');
+  };
+  search.oninput = list;
+  open.type = 'button';
+  open.onclick = async () => {
+    picker.hidden = !picker.hidden;
+    if (picker.hidden) return;
+    list();
+    if (emojiList) return;
+    try {
+      emojiList = (await api('https://misskey.io/api/emojis', json({}))).emojis;
+      list();
+    } catch (e) {
+      note.textContent = '絵文字一覧を読み込めませんでした（' + e.message + '）';
+    }
+  };
+  picker.append(search, found);
+  area.append(chips, picker, note);
+  paint();
+  return {area, paint};
+}
+
 function actions(p, source) {
   const row = el('div', 'actions');
   const note = el('span', 'err');
+  let paintLike, reaction;
   const make = (kind, flag, label) => {
     const b = el('button');
     const paint = () => {
@@ -247,6 +363,7 @@ function actions(p, source) {
       b.setAttribute('aria-pressed', p[flag]);
     };
     paint();
+    if (kind === 'like') paintLike = paint;
     b.onclick = async () => {
       const on = !p[flag];
       if (kind === 'repost' && !confirm(on ? 'RPしますか？' : 'RPを取り消しますか？')) return;
@@ -258,6 +375,7 @@ function actions(p, source) {
         note.textContent = '失敗しました（' + e.message + '）' + (e.status === 401 || e.status === 403 ? ' トークンの権限を確認してください' : '');
       }
       b.disabled = false; paint();
+      reaction?.paint();
     };
     return b;
   };
@@ -275,6 +393,10 @@ function actions(p, source) {
     row.prepend(b);
   }
   row.append(note);
+  if (source.label === 'Misskey') {
+    reaction = reactionArea(p, () => { paintLike(); reaction.paint(); });
+    row.append(reaction.area);
+  }
   return row;
 }
 
