@@ -45,6 +45,11 @@ a{color:LinkText;font-size:13px}
 .actions .chips button{min-height:36px;padding:4px 8px}
 .chips img.emoji{max-width:110px}
 .picker{margin-top:8px}
+.media .blur{position:relative;overflow:hidden;padding:0;border:0;border-radius:8px;aspect-ratio:1;min-width:0}
+.media .blur img{display:block;height:100%;filter:blur(24px);transform:scale(1.2)}
+.media .blur span{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:8px;font-size:13px;color:#fff;text-shadow:0 0 4px #000;background:#0005}
+.media .blur.shown img{filter:none;transform:none}
+.media .blur.shown span{display:none}
 #more{display:block;margin:16px auto}
 [hidden]{display:none!important}
 </style>
@@ -139,7 +144,8 @@ async function misskey(s) {
       toUsers:[...new Set([n.userId || u.id, ...(n.visibleUserIds || [])])].filter(Boolean), liked:!!n.myReaction, reposted:false,
       noRepost:n.visibility === 'followers' || n.visibility === 'specified', visibility:n.visibility, localOnly:!!n.localOnly, time:Date.parse(w.createdAt), by:pure ? (w.user.name || w.user.username) : '',
       name:u.name || u.username, handle:'@' + u.username + (u.host ? '@' + u.host : ''), icon:u.avatarUrl, text, cw:n.cw,
-      sensitive:files.some(f => f.isSensitive), images:files.filter(f => f.type?.startsWith('image/') && f.thumbnailUrl).map(f => f.thumbnailUrl),
+      hasCw:n.cw != null,
+      blur:files.filter(f => f.type?.startsWith('image/') && f.thumbnailUrl).map(f => !!f.isSensitive), images:files.filter(f => f.type?.startsWith('image/') && f.thumbnailUrl).map(f => f.thumbnailUrl),
       url:'https://misskey.io/notes/' + n.id};
   });
 }
@@ -425,6 +431,15 @@ function rich(tag, cls, text, emoji) {
   return e;
 }
 
+function blurred(src) {
+  const b = el('button', 'blur');
+  b.type = 'button';
+  b.append(img(src), el('span', '', '閲覧注意（タップで表示）'));
+  b.setAttribute('aria-pressed', 'false');
+  b.onclick = () => b.setAttribute('aria-pressed', b.classList.toggle('shown'));
+  return b;
+}
+
 function card(p, source) {
   const label = source.label;
   const art = el('article');
@@ -437,10 +452,14 @@ function card(p, source) {
   body.append(rich('div', 'text', p.text, p.emoji));
   if (p.images.length) {
     const g = el('div', 'media');
-    p.images.forEach(src => g.append(img(src)));
+    p.images.forEach((src, i) => {
+      // CW を開いた後はぼかさない
+      const hide = !(p.hasCw || p.cw) && (p.blur ? p.blur[i] : p.sensitive);
+      g.append(hide ? blurred(src) : img(src));
+    });
     body.append(g);
   }
-  if (p.cw || p.sensitive) {
+  if (p.cw || p.hasCw) {
     const d = el('details');
     d.append(rich('summary', '', p.cw || '閲覧注意（タップで表示）', p.emoji), body);
     art.append(d);
