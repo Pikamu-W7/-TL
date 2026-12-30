@@ -15,7 +15,13 @@ header{position:sticky;top:0;display:flex;gap:8px;align-items:center;padding:cal
 h1{font-size:17px;margin:0;flex:1}
 button{font:inherit;padding:8px 14px;border-radius:8px;border:1px solid var(--line);background:transparent;color:inherit}
 input{box-sizing:border-box;width:100%;font:inherit;padding:8px;margin:4px 0 12px;border-radius:8px;border:1px solid var(--line);background:transparent;color:inherit}
-#settings,#status{padding:8px 16px}
+#settings,#status,#compose{padding:8px 16px}
+#compose{border-bottom:1px solid var(--line)}
+textarea,select{box-sizing:border-box;width:100%;font:inherit;padding:8px;margin:4px 0 8px;border-radius:8px;border:1px solid var(--line);background:Canvas;color:CanvasText}
+#targets label{display:flex;gap:8px;align-items:center;min-height:36px}
+#targets input{width:20px;height:20px;margin:0}
+#targets .over{color:#e5484d;font-weight:bold}
+#result{font-size:14px;white-space:pre-line;margin-top:8px}
 #status{font-size:13px;white-space:pre-line}
 article{padding:12px 16px;border-bottom:1px solid var(--line)}
 .meta{display:flex;gap:8px;align-items:center;font-size:13px}
@@ -38,7 +44,7 @@ a{color:LinkText;font-size:13px}
 </style>
 </head>
 <body>
-<header><h1>まとめTL</h1><button id="reload">更新</button><button id="toggle">設定</button></header>
+<header><h1>まとめTL</h1><button id="write">投稿</button><button id="reload">更新</button><button id="toggle">設定</button></header>
 <form id="settings" hidden>
 <label>pawoo.net のアクセストークン<input id="powoo" type="password" autocomplete="off"></label>
 <label>misskey.io のアクセストークン<input id="misskey" type="password" autocomplete="off"></label>
@@ -46,6 +52,17 @@ a{color:LinkText;font-size:13px}
 <label>Bluesky のアプリパスワード<input id="apppw" type="password" autocomplete="off"></label>
 <button type="submit">保存して読み込む</button>
 <button type="button" id="clear">この端末から削除</button>
+</form>
+<form id="compose" hidden>
+<textarea id="body" rows="5" placeholder="いまどうしてる？" aria-label="本文"></textarea>
+<div id="targets"></div>
+<label>公開範囲<select id="vis">
+<option value="public">公開</option>
+<option value="unlisted">ホームのみ（Blueskyには送れません）</option>
+<option value="private">フォロワー限定（Blueskyには送れません）</option>
+</select></label>
+<button type="submit" id="send">投稿する</button>
+<div id="result" role="status"></div>
 </form>
 <div id="status"></div>
 <main id="list"></main>
@@ -294,6 +311,101 @@ async function load(reset) {
   busy = false;
 }
 
+const NETS = [
+  {label:'Pawoo', max:500, ready:() => conf.powoo, post:postPawoo},
+  {label:'Misskey', max:3000, ready:() => conf.misskey, post:postMisskey},
+  {label:'Bluesky', max:300, ready:() => conf.handle && conf.apppw, post:postBluesky}
+];
+const session = {}; // Bluesky の投稿用ログイン
+
+async function postPawoo(text, vis) {
+  await api('https://pawoo.net/api/v1/statuses', json({status:text, visibility:vis}, {Authorization:'Bearer ' + conf.powoo}));
+}
+async function postMisskey(text, vis) {
+  const visibility = {public:'public', unlisted:'home', private:'followers'}[vis];
+  await api('https://misskey.io/api/notes/create', json({i:conf.misskey, text, visibility}));
+}
+// URL とハッシュタグをリンクにする（位置は UTF-8 のバイト数で指定する）
+function facets(text) {
+  const bytes = str => new TextEncoder().encode(str).length;
+  return [...text.matchAll(/(https?:\/\/[!-~]+)|(?<=^|\s)[#＃]([^\s#＃]+)/g)].map(m => {
+    const found = m[1] ? m[1].replace(/[.,;:!?)\]'"]+$/, '') : m[0];
+    const start = bytes(text.slice(0, m.index));
+    return {index:{byteStart:start, byteEnd:start + bytes(found)},
+      features:[m[1] ? {$type:'app.bsky.richtext.facet#link', uri:found} : {$type:'app.bsky.richtext.facet#tag', tag:m[2]}]};
+  });
+}
+async function postBluesky(text) {
+  const send = () => api(session.host + '/xrpc/com.atproto.repo.createRecord', json({repo:session.did, collection:'app.bsky.feed.post',
+    record:{$type:'app.bsky.feed.post', text, facets:facets(text), langs:['ja'], createdAt:new Date().toISOString()}},
+    {Authorization:'Bearer ' + session.jwt}));
+  if (!session.jwt) await bskyLogin(session);
+  try { await send(); }
+  catch (e) {
+    if (e.status !== 400 && e.status !== 401) throw e;
+    await bskyLogin(session);
+    await send();
+  }
+}
+
+const length = text => [...new Intl.Segmenter().segment(text)].length;
+let sending = false;
+
+function buildTargets() {
+  $('targets').replaceChildren(...NETS.filter(n => n.ready()).map(n => {
+    const label = el('label'), box = el('input');
+    box.type = 'checkbox'; box.checked = true; box.value = n.label;
+    label.append(box, el('span'));
+    return label;
+  }));
+  count();
+}
+function count() {
+  const len = length($('body').value.trim()), pub = $('vis').value === 'public';
+  let ok = len > 0, any = false;
+  $('targets').querySelectorAll('input').forEach(box => {
+    const n = NETS.find(x => x.label === box.value);
+    box.disabled = sending || (n.label === 'Bluesky' && !pub);
+    const active = box.checked && !box.disabled;
+    box.nextSibling.textContent = n.label + '　' + len + ' / ' + n.max;
+    box.nextSibling.className = active && len > n.max ? 'over' : '';
+    if (active) { any = true; if (len > n.max) ok = false; }
+  });
+  $('send').disabled = sending || !ok || !any;
+}
+
+$('write').onclick = () => {
+  $('compose').hidden = !$('compose').hidden;
+  if (!$('compose').hidden) { buildTargets(); scrollTo(0, 0); $('body').focus(); }
+};
+$('body').oninput = $('vis').onchange = $('targets').onchange = count;
+$('compose').onsubmit = async e => {
+  e.preventDefault();
+  if (sending) return;
+  const text = $('body').value.trim(), vis = $('vis').value;
+  const boxes = [...$('targets').querySelectorAll('input')].filter(b => b.checked && !b.disabled);
+  if (!boxes.length || !confirm(boxes.map(b => b.value).join('・') + ' に投稿しますか？（' + $('vis').selectedOptions[0].textContent.split('（')[0] + '）')) return;
+  sending = true; $('body').readOnly = true; $('vis').disabled = true; count();
+  $('result').textContent = '送信中…';
+  const results = await Promise.all(boxes.map(async box => {
+    try {
+      await NETS.find(n => n.label === box.value).post(text, vis);
+      box.checked = false; // 成功した先は外して、二重投稿を防ぐ
+      return {ok:true, msg:box.value + ': 投稿しました'};
+    } catch (err) {
+      return {ok:false, msg:box.value + ': 失敗しました（' + err.message + '）'};
+    }
+  }));
+  sending = false; $('body').readOnly = false; $('vis').disabled = false;
+  const failed = results.some(r => !r.ok);
+  $('result').textContent = results.map(r => r.msg).join('\n') + (failed ? '\n失敗した先は、実際に投稿されていないか確認してから「投稿する」で再送してください。' : '');
+  if (!failed) {
+    $('body').value = '';
+    buildTargets();
+    load(true);
+  } else count();
+};
+
 FIELDS.forEach(f => $(f).value = conf[f] || '');
 $('toggle').onclick = () => $('settings').hidden = !$('settings').hidden;
 $('reload').onclick = () => load(true);
@@ -303,6 +415,8 @@ $('settings').onsubmit = e => {
   FIELDS.forEach(f => conf[f] = $(f).value.trim());
   try { localStorage.setItem(KEY, JSON.stringify(conf)); } catch {}
   $('settings').hidden = true;
+  session.jwt = null;
+  buildTargets();
   load(true);
 };
 $('clear').onclick = () => {
