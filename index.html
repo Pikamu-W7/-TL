@@ -39,6 +39,7 @@ a{color:LinkText;font-size:13px}
 .actions button{font-size:14px;min-height:40px}
 .actions .on{font-weight:bold;border-color:currentColor}
 .err{font-size:13px}
+.reply{flex-basis:100%}
 #more{display:block;margin:16px auto}
 [hidden]{display:none!important}
 </style>
@@ -108,7 +109,7 @@ const mastodon = (host, key) => async s => {
   s.cursor = data.at(-1)?.id; s.done = !data.length;
   return data.map(w => {
     const p = w.reblog || w, a = p.account;
-    return {emoji:pawooEmoji(p.emojis, a.emojis), byEmoji:pawooEmoji(w.account.emojis), id:'p' + w.id, target:p.id, liked:!!p.favourited, reposted:!!p.reblogged,
+    return {emoji:pawooEmoji(p.emojis, a.emojis), byEmoji:pawooEmoji(w.account.emojis), id:'p' + w.id, target:p.id, vis:p.visibility || 'public', mention:'@' + a.acct + ' ', liked:!!p.favourited, reposted:!!p.reblogged,
       noRepost:p.visibility === 'private' || p.visibility === 'direct', time:Date.parse(w.created_at), by:w.reblog ? (w.account.display_name || w.account.username) : '',
       name:a.display_name || a.username, handle:'@' + a.acct, icon:a.avatar, text:plain(p.content), cw:p.spoiler_text,
       sensitive:p.sensitive, images:(p.media_attachments || []).filter(m => m.preview_url).map(m => m.preview_url), url:p.url || p.uri};
@@ -128,7 +129,8 @@ async function misskey(s) {
     let text = n.text || '';
     if (!pure && w.renote) text += '\n\n引用: ' + (w.renote.text || '（本文なし）');
     return {emoji:misskeyEmoji(u.host, w.renote?.emojis, w.renote?.user?.emojis, n.emojis, u.emojis),
-      byEmoji:misskeyEmoji(w.user.host, w.user.emojis), id:'m' + w.id, target:n.id, liked:!!n.myReaction, reposted:false,
+      byEmoji:misskeyEmoji(w.user.host, w.user.emojis), id:'m' + w.id, target:n.id, vis:n.visibility || 'public', mention:u.host ? '@' + u.username + '@' + u.host + ' ' : '',
+      toUsers:[...new Set([n.userId || u.id, ...(n.visibleUserIds || [])])].filter(Boolean), liked:!!n.myReaction, reposted:false,
       noRepost:n.visibility === 'followers' || n.visibility === 'specified', visibility:n.visibility, localOnly:!!n.localOnly, time:Date.parse(w.createdAt), by:pure ? (w.user.name || w.user.username) : '',
       name:u.name || u.username, handle:'@' + u.username + (u.host ? '@' + u.host : ''), icon:u.avatarUrl, text, cw:n.cw,
       sensitive:files.some(f => f.isSensitive), images:files.filter(f => f.type?.startsWith('image/') && f.thumbnailUrl).map(f => f.thumbnailUrl),
@@ -154,7 +156,8 @@ async function bluesky(s) {
     const quote = e?.record?.record || e?.record;
     let text = p.record.text || '';
     if (quote?.value?.text) text += '\n\n引用: ' + quote.value.text;
-    return {target:p.uri, cid:p.cid, likeUri:p.viewer?.like, repostUri:p.viewer?.repost,
+    return {vis:'public', mention:'', noReply:!!p.viewer?.replyDisabled,
+      root:p.record.reply?.root || {uri:p.uri, cid:p.cid}, target:p.uri, cid:p.cid, likeUri:p.viewer?.like, repostUri:p.viewer?.repost,
       liked:!!p.viewer?.like, reposted:!!p.viewer?.repost, noRepost:false, id:'b' + p.uri + (repost ? f.reason.indexedAt : ''), time:Date.parse(repost ? f.reason.indexedAt : p.indexedAt),
       by:repost ? (f.reason.by.displayName || f.reason.by.handle) : '', name:a.displayName || a.handle, handle:'@' + a.handle,
       icon:a.avatar, text, cw:'', sensitive:!!p.labels?.length, images,
@@ -199,6 +202,40 @@ async function actBluesky(p, kind, on, s) {
   p[key] = on ? r.uri : undefined;
 }
 
+const drafts = new Map(); // 返信の下書き（再表示しても残す）
+const VIS = {public:'公開', unlisted:'ホームのみ', home:'ホームのみ', private:'フォロワー限定', followers:'フォロワー限定', direct:'指定した相手のみ', specified:'指定した相手のみ'};
+
+function replyBox(p, source) {
+  const net = NETS.find(n => n.label === source.label);
+  const id = source.label + p.id;
+  const box = el('div', 'reply'), area = el('textarea'), info = el('div', 'err'), send = el('button', '', '返信を送る');
+  area.rows = 3; area.value = drafts.get(id) ?? p.mention; area.setAttribute('aria-label', '返信の本文');
+  let busy = false;
+  const count = () => {
+    const len = length(area.value.trim());
+    info.textContent = (VIS[p.vis] || p.vis) + '　' + len + ' / ' + net.max;
+    send.disabled = busy || !len || len > net.max || area.value.trim() === p.mention.trim();
+  };
+  area.oninput = () => { drafts.set(id, area.value); count(); };
+  send.onclick = async () => {
+    const text = area.value.trim();
+    if (!confirm(source.label + ' で返信しますか？（' + (VIS[p.vis] || p.vis) + '）')) return;
+    busy = true; area.readOnly = true; count();
+    try {
+      await net.post(text, p.vis, p);
+      drafts.delete(id);
+      box.replaceChildren(el('div', 'err', '返信しました'));
+      return;
+    } catch (e) {
+      busy = false; area.readOnly = false; count();
+      info.textContent = '失敗しました（' + e.message + '）。送信されていないか確認してから再送してください。';
+    }
+  };
+  count();
+  box.append(area, info, send);
+  return box;
+}
+
 function actions(p, source) {
   const row = el('div', 'actions');
   const note = el('span', 'err');
@@ -226,6 +263,17 @@ function actions(p, source) {
   };
   row.append(make('like', 'liked', on => on ? '♥ いいね済み' : '♡ いいね'));
   if (!p.noRepost) row.append(make('repost', 'reposted', on => on ? '🔁 RP済み' : '🔁 RP'));
+  if (!p.noReply) {
+    const b = el('button', '', '↩ 返信');
+    b.onclick = () => {
+      const open = row.querySelector('.reply');
+      if (open) return open.remove();
+      const box = replyBox(p, source);
+      row.append(box);
+      box.firstChild.focus();
+    };
+    row.prepend(b);
+  }
   row.append(note);
   return row;
 }
@@ -317,8 +365,10 @@ async function load(reset) {
   busy = false;
 }
 
-const mastodonPost = (host, key) => async (text, vis) => {
-  await api('https://' + host + '/api/v1/statuses', json({status:text, visibility:vis}, {Authorization:'Bearer ' + conf[key]}));
+const mastodonPost = (host, key) => async (text, vis, to) => {
+  const body = {status:text, visibility:vis};
+  if (to) Object.assign(body, {in_reply_to_id:to.target, spoiler_text:to.cw || '', sensitive:!!to.cw});
+  await api('https://' + host + '/api/v1/statuses', json(body, {Authorization:'Bearer ' + conf[key]}));
 };
 const postPawoo = mastodonPost('pawoo.net', 'powoo');
 const postMstdn = mastodonPost('mstdn.jp', 'mstdn');
@@ -330,9 +380,15 @@ const NETS = [
 ];
 const session = {}; // Bluesky の投稿用ログイン
 
-async function postMisskey(text, vis) {
-  const visibility = {public:'public', unlisted:'home', private:'followers'}[vis];
-  await api('https://misskey.io/api/notes/create', json({i:conf.misskey, text, visibility}));
+async function postMisskey(text, vis, to) {
+  const visibility = to ? to.vis : {public:'public', unlisted:'home', private:'followers'}[vis];
+  const body = {i:conf.misskey, text, visibility};
+  if (to) {
+    Object.assign(body, {replyId:to.target, localOnly:to.localOnly});
+    if (to.cw) body.cw = to.cw;
+    if (visibility === 'specified') body.visibleUserIds = to.toUsers;
+  }
+  await api('https://misskey.io/api/notes/create', json(body));
 }
 // URL とハッシュタグをリンクにする（位置は UTF-8 のバイト数で指定する）
 function facets(text) {
@@ -344,9 +400,10 @@ function facets(text) {
       features:[m[1] ? {$type:'app.bsky.richtext.facet#link', uri:found} : {$type:'app.bsky.richtext.facet#tag', tag:m[2]}]};
   });
 }
-async function postBluesky(text) {
+async function postBluesky(text, vis, to) {
   const send = () => api(session.host + '/xrpc/com.atproto.repo.createRecord', json({repo:session.did, collection:'app.bsky.feed.post',
-    record:{$type:'app.bsky.feed.post', text, facets:facets(text), langs:['ja'], createdAt:new Date().toISOString()}},
+    record:{$type:'app.bsky.feed.post', text, facets:facets(text),
+      reply:to ? {root:to.root, parent:{uri:to.target, cid:to.cid}} : undefined, langs:['ja'], createdAt:new Date().toISOString()}},
     {Authorization:'Bearer ' + session.jwt}));
   if (!session.jwt) await bskyLogin(session);
   try { await send(); }
