@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https:; connect-src https://powoo.net https://misskey.io https://bsky.social https://*.host.bsky.network; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https:; connect-src https://pawoo.net https://misskey.io https://bsky.social https://*.host.bsky.network; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="まとめTL">
@@ -22,7 +22,7 @@ article{padding:12px 16px;border-bottom:1px solid var(--line)}
 .meta img{width:36px;height:36px;border-radius:8px}
 .name{flex:1;min-width:0;overflow-wrap:anywhere}
 .tag{font-size:11px;padding:1px 6px;border-radius:4px;color:#fff}
-.Powoo{background:#b56a00}.Misskey{background:#4a7d00}.Bluesky{background:#0a66d0}
+.Pawoo{background:#b56a00}.Misskey{background:#4a7d00}.Bluesky{background:#0a66d0}
 .text{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0}
 .media{display:grid;grid-template-columns:1fr 1fr;gap:4px}
 .media img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:8px}
@@ -34,7 +34,7 @@ a{color:LinkText;font-size:13px}
 <body>
 <header><h1>まとめTL</h1><button id="reload">更新</button><button id="toggle">設定</button></header>
 <form id="settings" hidden>
-<label>powoo.net のアクセストークン<input id="powoo" type="password" autocomplete="off"></label>
+<label>pawoo.net のアクセストークン<input id="powoo" type="password" autocomplete="off"></label>
 <label>misskey.io のアクセストークン<input id="misskey" type="password" autocomplete="off"></label>
 <label>Bluesky のハンドル（例: name.bsky.social）<input id="handle" autocapitalize="off" autocorrect="off"></label>
 <label>Bluesky のアプリパスワード<input id="apppw" type="password" autocomplete="off"></label>
@@ -68,7 +68,7 @@ function plain(html) {
 
 async function powoo(s) {
   const q = s.cursor ? '&max_id=' + encodeURIComponent(s.cursor) : '';
-  const data = await api('https://powoo.net/api/v1/timelines/home?limit=30' + q, {headers:{Authorization:'Bearer ' + conf.powoo}});
+  const data = await api('https://pawoo.net/api/v1/timelines/home?limit=30' + q, {headers:{Authorization:'Bearer ' + conf.powoo}});
   s.cursor = data.at(-1)?.id; s.done = !data.length;
   return data.map(w => {
     const p = w.reblog || w, a = p.account;
@@ -168,7 +168,7 @@ async function load(reset) {
   if (busy) return;
   busy = true; $('status').textContent = '読み込み中…';
   if (reset) sources = [
-    conf.powoo && {label:'Powoo', fetch:powoo},
+    conf.powoo && {label:'Pawoo', fetch:powoo},
     conf.misskey && {label:'Misskey', fetch:misskey},
     conf.handle && conf.apppw && {label:'Bluesky', fetch:bluesky}
   ].filter(Boolean).map(s => ({...s, posts:[], done:false}));
