@@ -76,6 +76,14 @@ button.net{display:flex;padding:0;border:0;border-radius:8px}
 .net .sns{width:44px;height:44px;border-radius:8px}
 .net.gray img{filter:grayscale(1);opacity:.55}
 #chars{margin-left:auto;font-size:18px}
+:root,body{overscroll-behavior-y:contain}
+.meta .avatar{display:flex;padding:0;border:0;border-radius:8px;flex:none}
+dialog#profile{box-sizing:border-box;width:100%;max-width:640px;height:100vh;height:100dvh;max-height:none;padding:0;border:0;background:Canvas;color:CanvasText;overflow-y:auto;overscroll-behavior:contain}
+.pbar{position:sticky;top:0;z-index:2;padding:calc(8px + env(safe-area-inset-top)) 16px 8px;background:Canvas;border-bottom:1px solid var(--line)}
+#phead,#pstatus{padding:12px 16px}
+#phead{border-bottom:1px solid var(--line)}
+.counts{font-size:13px;margin-bottom:8px}
+#pull{position:fixed;left:50%;transform:translateX(-50%);top:calc(64px + env(safe-area-inset-top));z-index:6;padding:6px 16px;border-radius:999px;font-size:13px;background:#000c;color:#fff;pointer-events:none}
 #status:empty{display:none}
 .col h2{position:sticky;top:0;z-index:1;margin:0;padding:8px 16px;font-size:15px;background:Canvas;border-bottom:1px solid var(--line)}
 summary{padding:8px 0;cursor:pointer}
@@ -155,6 +163,14 @@ body.cols{height:100vh;overflow:hidden;display:flex;flex-direction:column}
 </form>
 </div>
 <button id="write" aria-label="投稿する">✎</button>
+<div id="pull" aria-live="polite" hidden></div>
+<dialog id="profile" aria-label="アカウント">
+<div class="pbar"><button type="button" id="pclose">← 戻る</button></div>
+<div id="phead"></div>
+<div id="plist"></div>
+<div id="pstatus"></div>
+<button type="button" id="pmore" class="col-more" hidden>もっと読む</button>
+</dialog>
 <dialog id="zoom" aria-label="画像の拡大表示">
 <img id="zimg" alt="">
 <div class="zbar"><button type="button" id="zprev">‹ 前</button><span id="zcount"></span><button type="button" id="znext">次 ›</button><button type="button" id="zclose">✕ 閉じる</button></div>
@@ -197,11 +213,11 @@ function misskeyEmoji(host, ...maps) {
 
 const mastodon = (host, key) => async s => {
   const q = s.cursor ? '&max_id=' + encodeURIComponent(s.cursor) : '';
-  const data = await api('https://' + host + '/api/v1/timelines/home?limit=30' + q, {headers:{Authorization:'Bearer ' + conf[key]}});
+  const data = await api('https://' + host + (s.user ? '/api/v1/accounts/' + encodeURIComponent(s.user) + '/statuses' : '/api/v1/timelines/home') + '?limit=30' + q, {headers:{Authorization:'Bearer ' + conf[key]}});
   s.cursor = data.at(-1)?.id; s.done = !data.length;
   return data.map(w => {
     const p = w.reblog || w, a = p.account;
-    return {emoji:pawooEmoji(p.emojis, a.emojis), byEmoji:pawooEmoji(w.account.emojis), id:'p' + w.id, target:p.id, vis:p.visibility || 'public', mention:'@' + a.acct + ' ', liked:!!p.favourited, reposted:!!p.reblogged, likes:p.favourites_count, reposts:p.reblogs_count,
+    return {author:a.id, emoji:pawooEmoji(p.emojis, a.emojis), byEmoji:pawooEmoji(w.account.emojis), id:'p' + w.id, target:p.id, vis:p.visibility || 'public', mention:'@' + a.acct + ' ', liked:!!p.favourited, reposted:!!p.reblogged, likes:p.favourites_count, reposts:p.reblogs_count,
       noRepost:p.visibility === 'private' || p.visibility === 'direct', time:Date.parse(w.created_at), by:w.reblog ? (w.account.display_name || w.account.username) : '',
       name:a.display_name || a.username, handle:'@' + a.acct, icon:a.avatar, text:plain(p.content), cw:p.spoiler_text,
       sensitive:p.sensitive, images:(p.media_attachments || []).filter(m => m.preview_url).map(m => m.preview_url),
@@ -257,7 +273,7 @@ function blocks(content) {
 
 async function tumblr(s) {
   const offset = s.cursor || 0;
-  const posts = (await tumblrCall('/user/dashboard?npf=true&limit=20&offset=' + offset)).posts;
+  const posts = (await tumblrCall((s.user ? '/blog/' + encodeURIComponent(s.user) + '/posts' : '/user/dashboard') + '?npf=true&limit=20&offset=' + offset)).posts;
   s.cursor = offset + posts.length; s.done = !posts.length;
   return posts.map(w => {
     const trail = (w.trail || []).map(t => ({who:t.blog?.name || t.broken_blog_name || '不明', ...blocks(t.content)}));
@@ -265,7 +281,7 @@ async function tumblr(s) {
     const plainReblog = trail.length && !own.text && !own.images.length;
     const name = plainReblog ? trail.at(-1).who : w.blog_name;
     const text = [...trail.map(t => t.text && (trail.length > 1 || !plainReblog ? t.who + ': ' : '') + t.text), own.text].filter(Boolean).join('\n\n');
-    return {id:'t' + w.id_string, time:w.timestamp * 1000, by:plainReblog ? w.blog_name : '', name, handle:'',
+    return {author:name, id:'t' + w.id_string, time:w.timestamp * 1000, by:plainReblog ? w.blog_name : '', name, handle:'',
       icon:TUMBLR + '/blog/' + encodeURIComponent(name) + '/avatar/64', text, cw:'',
       sensitive:!!w.community_labels?.has_community_label, images:[...trail.flatMap(t => t.images), ...own.images], full:[...trail.flatMap(t => t.full), ...own.full],
       url:w.post_url, target:w.id_string, reblogKey:w.reblog_key, liked:!!w.liked, reposted:false, noRepost:false, noReply:true, noUndo:true};
@@ -300,16 +316,17 @@ async function finishTumblrLogin() {
 }
 
 async function misskey(s) {
-  const body = {i:conf.misskey, limit:50};
+  const body = {i:conf.misskey, limit:s.user ? 30 : 50};
+  if (s.user) body.userId = s.user;
   if (s.cursor) body.untilId = s.cursor;
-  const data = await api('https://misskey.io/api/notes/timeline', json(body));
+  const data = await api('https://misskey.io/api/' + (s.user ? 'users/notes' : 'notes/timeline'), json(body));
   s.cursor = data.at(-1)?.id; s.done = !data.length;
   return data.map(w => {
     const pure = w.renote && !w.text && !w.cw && !(w.files || []).length && !w.poll;
     const n = pure ? w.renote : w, u = n.user, files = n.files || [];
     let text = n.text || '';
     if (!pure && w.renote) text += '\n\n引用: ' + (w.renote.text || '（本文なし）');
-    return {reposts:n.renoteCount, full:files.filter(f => f.type?.startsWith('image/') && f.thumbnailUrl).map(f => f.url || f.thumbnailUrl),
+    return {author:u.id, reposts:n.renoteCount, full:files.filter(f => f.type?.startsWith('image/') && f.thumbnailUrl).map(f => f.url || f.thumbnailUrl),
       emoji:misskeyEmoji(u.host, w.renote?.emojis, w.renote?.user?.emojis, n.emojis, u.emojis),
       byEmoji:misskeyEmoji(w.user.host, w.user.emojis), id:'m' + w.id, target:n.id, reactions:{...n.reactions}, reactionEmojis:n.reactionEmojis || {}, myReaction:n.myReaction || null,
       likeOnly:n.reactionAcceptance === 'likeOnly', vis:n.visibility || 'public', mention:u.host ? '@' + u.username + '@' + u.host + ' ' : '',
@@ -334,7 +351,7 @@ const shortHandle = h => h.replace(/\.bsky\.social$/, '');
 async function bluesky(s) {
   if (!s.jwt) await bskyLogin(s);
   const q = s.cursor ? '&cursor=' + encodeURIComponent(s.cursor) : '';
-  const data = await api(s.host + '/xrpc/app.bsky.feed.getTimeline?limit=50' + q, {headers:{Authorization:'Bearer ' + s.jwt}});
+  const data = await api(s.host + '/xrpc/app.bsky.feed.' + (s.user ? 'getAuthorFeed?limit=30&actor=' + encodeURIComponent(s.user) : 'getTimeline?limit=50') + q, {headers:{Authorization:'Bearer ' + s.jwt}});
   s.cursor = data.cursor; s.done = !data.cursor || !data.feed.length;
   return data.feed.map(f => {
     const p = f.post, a = p.author, e = p.embed, repost = f.reason?.$type?.endsWith('#reasonRepost');
@@ -344,7 +361,7 @@ async function bluesky(s) {
     let text = p.record.text || '';
     if (quote?.value?.text) text += '\n\n引用: ' + quote.value.text;
     return {vis:'public', mention:'', noReply:!!p.viewer?.replyDisabled,
-      likes:p.likeCount, reposts:p.repostCount, full, root:p.record.reply?.root || {uri:p.uri, cid:p.cid}, target:p.uri, cid:p.cid, likeUri:p.viewer?.like, repostUri:p.viewer?.repost,
+      likes:p.likeCount, reposts:p.repostCount, full, root:p.record.reply?.root || {uri:p.uri, cid:p.cid}, author:a.did, target:p.uri, cid:p.cid, likeUri:p.viewer?.like, repostUri:p.viewer?.repost,
       liked:!!p.viewer?.like, reposted:!!p.viewer?.repost, noRepost:false, id:'b' + p.uri + (repost ? f.reason.indexedAt : ''), time:Date.parse(repost ? f.reason.indexedAt : p.indexedAt),
       by:repost ? (f.reason.by.displayName || shortHandle(f.reason.by.handle)) : '', name:a.displayName || shortHandle(a.handle), handle:'@' + shortHandle(a.handle),
       icon:a.avatar, text, cw:'', sensitive:!!p.labels?.length, images,
@@ -665,6 +682,90 @@ function snsIcon(label) {
   return e;
 }
 
+// ---- アカウント表示 ----
+let profileSource;
+const emojiOf = (list) => pawooEmoji(list);
+async function profileInfo(src, id) {
+  if (src.label === 'Pawoo' || src.label === 'mstdn') {
+    const [host, key] = src.label === 'Pawoo' ? ['pawoo.net', 'powoo'] : ['mstdn.jp', 'mstdn'];
+    const a = await api('https://' + host + '/api/v1/accounts/' + encodeURIComponent(id), {headers:{Authorization:'Bearer ' + conf[key]}});
+    return {name:a.display_name || a.username, handle:'@' + a.acct, icon:a.avatar, bio:plain(a.note), url:a.url,
+      following:a.following_count, followers:a.followers_count, emoji:emojiOf(a.emojis)};
+  }
+  if (src.label === 'Misskey') {
+    const u = await api('https://misskey.io/api/users/show', json({i:conf.misskey, userId:id}));
+    const handle = '@' + u.username + (u.host ? '@' + u.host : '');
+    return {name:u.name || u.username, handle, icon:u.avatarUrl, bio:u.description, url:'https://misskey.io/' + handle,
+      following:u.followingCount, followers:u.followersCount, emoji:misskeyEmoji(u.host, u.emojis)};
+  }
+  if (src.label === 'Bluesky') {
+    const read = () => api(src.host + '/xrpc/app.bsky.actor.getProfile?actor=' + encodeURIComponent(id), {headers:{Authorization:'Bearer ' + src.jwt}});
+    if (!src.jwt) await bskyLogin(src);
+    let a;
+    try { a = await read(); }
+    catch (e) {
+      if (e.status !== 400 && e.status !== 401) throw e;
+      await bskyLogin(src);
+      a = await read();
+    }
+    return {name:a.displayName || shortHandle(a.handle), handle:'@' + shortHandle(a.handle), icon:a.avatar, bio:a.description,
+      url:'https://bsky.app/profile/' + a.did, following:a.followsCount, followers:a.followersCount};
+  }
+  const b = (await tumblrCall('/blog/' + encodeURIComponent(id) + '/info')).blog;
+  return {name:b.title || b.name, handle:b.name, icon:TUMBLR + '/blog/' + encodeURIComponent(id) + '/avatar/128',
+    bio:plain(b.description), url:b.url};
+}
+
+async function loadProfile(src) {
+  if (src.busy) return;
+  src.busy = true;
+  $('pstatus').textContent = '読み込み中…'; $('pmore').hidden = true;
+  try {
+    const got = await src.fetch(src);
+    if (src !== profileSource) return; // 別の画面に切り替わっていたら捨てる
+    const seen = new Set(src.posts.map(p => p.id));
+    const fresh = got.filter(p => !seen.has(p.id));
+    src.posts.push(...fresh);
+    $('plist').append(...fresh.map(p => card(p, src)));
+    $('pstatus').textContent = src.posts.length ? '' : '投稿がありません。';
+  } catch (e) {
+    if (src !== profileSource) return;
+    src.jwt = null;
+    $('pstatus').textContent = '投稿を読み込めませんでした（' + e.message + '）';
+  }
+  src.busy = false;
+  $('pmore').hidden = src.done;
+}
+
+async function openProfile(p, source) {
+  if (profileSource && $('profile').open && profileSource.user === p.author && profileSource.label === source.label) return;
+  const src = profileSource = {label:source.label, fetch:source.fetch, act:source.act, jwt:source.jwt, host:source.host, did:source.did,
+    user:p.author, posts:[], done:false};
+  $('phead').replaceChildren(el('div', 'name', p.name + ' ' + p.handle));
+  $('plist').replaceChildren();
+  if (!$('profile').open) $('profile').showModal();
+  $('profile').scrollTop = 0;
+  try {
+    const u = await profileInfo(src, src.user);
+    if (src !== profileSource) return;
+    const top = el('div', 'meta');
+    if (u.icon) top.append(img(u.icon));
+    top.append(rich('div', 'name', u.name + ' ' + u.handle, u.emoji), snsIcon(src.label));
+    const parts = [top, rich('div', 'text', u.bio || '', u.emoji)];
+    if (typeof u.followers === 'number') parts.push(el('div', 'counts', 'フォロー ' + u.following + '　フォロワー ' + u.followers));
+    if (/^https:\/\//.test(u.url)) {
+      const a = el('a', '', '元のアカウントを開く');
+      a.href = u.url; a.target = '_blank'; a.rel = 'noopener noreferrer';
+      parts.push(a);
+    }
+    $('phead').replaceChildren(...parts);
+  } catch (e) {
+    if (src !== profileSource) return;
+    $('phead').append(el('div', 'err', 'プロフィールを読み込めませんでした（' + e.message + '）'));
+  }
+  loadProfile(src);
+}
+
 function card(p, source) {
   const label = source.label;
   const art = el('article');
@@ -674,7 +775,13 @@ function card(p, source) {
     art.append(by);
   }
   const meta = el('div', 'meta');
-  if (p.icon) meta.append(img(p.icon));
+  if (p.icon) {
+    const b = el('button', 'avatar');
+    b.type = 'button'; b.setAttribute('aria-label', p.name + ' のアカウントを表示');
+    b.append(img(p.icon));
+    b.onclick = () => openProfile(p, source);
+    meta.append(b);
+  }
   meta.append(rich('div', 'name', p.name + ' ' + p.handle, p.emoji), snsIcon(label));
   art.append(meta);
   const body = el('div');
@@ -1017,6 +1124,36 @@ $('toggle').onclick = () => { $('settings').hidden = !$('settings').hidden; scro
 $('accounts').open = !FIELDS.some(f => conf[f]);
 $('close').onclick = () => $('compose').hidden = true;
 $('zclose').onclick = () => $('zoom').close();
+$('pclose').onclick = () => $('profile').close();
+$('profile').onclose = () => profileSource = null;
+$('pmore').onclick = () => loadProfile(profileSource);
+
+// 一番上で下に引くと更新
+let pullFrom = null, pulled = 0;
+const atTop = e => {
+  if (!$('compose').hidden && !(wide.matches)) return false;
+  if ($('profile').open || $('zoom').open) return false;
+  const col = e.target.closest?.('.col');
+  return scrollY <= 0 && (!col || col.scrollTop <= 0) && !e.target.closest?.('textarea,select,#compose');
+};
+addEventListener('touchstart', e => {
+  pulled = 0;
+  pullFrom = e.touches.length === 1 && !busy && atTop(e) ? {x:e.touches[0].clientX, y:e.touches[0].clientY} : null;
+}, {passive:true});
+addEventListener('touchmove', e => {
+  if (!pullFrom) return;
+  const dx = e.touches[0].clientX - pullFrom.x, dy = e.touches[0].clientY - pullFrom.y;
+  if (e.touches.length > 1 || scrollY > 0 || Math.abs(dx) > Math.abs(dy)) { pullFrom = null; $('pull').hidden = true; return; }
+  pulled = dy;
+  $('pull').hidden = dy < 20;
+  $('pull').textContent = dy > 90 ? '離して更新' : '下に引いて更新';
+}, {passive:true});
+const endPull = e => {
+  if (pullFrom && pulled > 90 && e.type === 'touchend') load(true);
+  pullFrom = null; $('pull').hidden = true;
+};
+addEventListener('touchend', endPull);
+addEventListener('touchcancel', endPull);
 $('zprev').onclick = () => showZoom(zoomAt - 1);
 $('znext').onclick = () => showZoom(zoomAt + 1);
 $('zoom').onclick = e => { if (e.target === $('zoom') || e.target === $('zimg')) $('zoom').close(); };
